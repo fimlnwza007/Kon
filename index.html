@@ -3,259 +3,321 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Kon! Chainsaw Man Hand Detector</title>
+  <title>KON! Anime-Style Detector</title>
   <style>
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 16px;
-      background: #0f172a;
+      padding: 14px;
+      background: #090b10;
       color: #f8fafc;
       font-family: system-ui, -apple-system, sans-serif;
       text-align: center;
     }
-    h2 { margin: 0 0 12px; font-size: 20px; color: #f87171; }
-    .controls {
-      display: flex;
-      gap: 8px;
-      justify-content: center;
-      flex-wrap: wrap;
-      margin-bottom: 10px;
-    }
+    h2 { margin: 0 0 10px; font-size: 20px; letter-spacing: 0.04em; color: #ff5a5f; }
+    .controls { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-bottom: 8px; }
     button {
-      padding: 10px 16px;
-      font-size: 15px;
-      font-weight: 600;
-      border: none;
-      border-radius: 8px;
-      cursor: pointer;
-      color: #fff;
+      padding: 10px 15px; font-size: 14px; font-weight: 700;
+      border: none; border-radius: 8px; cursor: pointer; color: #fff;
     }
     #startBtn { background: #dc2626; }
-    #stopBtn { background: #475569; }
-    #testBtn { background: #0284c7; }
-    #status {
-      margin-bottom: 10px;
-      font-size: 15px;
-      font-weight: 600;
-      color: #34d399;
-    }
+    #stopBtn { background: #334155; }
+    #testBtn { background: #2563eb; }
+    #debugBtn { background: #0f766e; }
+    #status { margin-bottom: 8px; font-size: 14px; font-weight: 700; color: #34d399; }
     .stage {
-      position: relative;
-      width: 100%;
-      max-width: 520px;
-      margin: 0 auto;
-      background: #000;
-      border-radius: 14px;
-      overflow: hidden;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+      position: relative; width: 100%; max-width: 540px; margin: 0 auto;
+      background: #000; border-radius: 14px; overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.12);
     }
     video { display: none; }
     canvas { width: 100%; display: block; }
+    #hud {
+      max-width: 540px; margin: 8px auto 0; text-align: left;
+      font-size: 12px; color: #cbd5e1; background: #111827;
+      padding: 8px 12px; border-radius: 8px; display: none;
+    }
   </style>
 </head>
 <body>
-  <h2>KON! - Fox Devil Detector</h2>
+  <h2>KON! — Fox Devil (Anime Mode)</h2>
   <div class="controls">
     <button id="startBtn">เปิดกล้องหลัง</button>
     <button id="stopBtn">ปิดกล้อง</button>
     <button id="testBtn">เทสต์งับ</button>
+    <button id="debugBtn">ค่าตรวจจับ</button>
   </div>
-  <div id="status">กดปุ่ม "เปิดกล้องหลัง" เพื่อเริ่ม</div>
+  <div id="status">กด "เปิดกล้องหลัง" เพื่อเริ่ม</div>
   <div class="stage">
     <video id="vid" playsinline muted></video>
-    <canvas id="cvs" width="480" height="640"></canvas>
+    <canvas id="cvs" width="540" height="720"></canvas>
   </div>
+  <div id="hud"></div>
 
   <script type="module">
     import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
 
     const statusEl = document.getElementById("status");
+    const hudEl = document.getElementById("hud");
     const vid = document.getElementById("vid");
     const cvs = document.getElementById("cvs");
     const ctx = cvs.getContext("2d");
 
-    let landmarker = null;
-    let stream = null;
-    let rafId = null;
-    let lastTrigger = 0;
-    let animStart = 0;
-    let bitePos = { x: 240, y: 320 };
+    let landmarker = null, stream = null, rafId = null;
+    let showHud = false;
+    let holdFrames = 0;
+    let lastTrigger = 0, animStart = 0;
+    let bitePos = { x: 270, y: 360 };
     let biteAngle = 0;
+    let smoothLm = null;
 
-    function dist(a, b) {
-      return Math.hypot(a.x - b.x, a.y - b.y);
-    }
+    const HAND_CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],[0,17]
+    ];
 
-    function isKonPose(lm) {
-      const palm = Math.max(dist(lm[0], lm[9]), 1e-6);
-      const pinch = dist(lm[4], lm[8]) / palm;
-      const ext = [
-        dist(lm[12], lm[0]) > dist(lm[10], lm[0]) * 1.08,
-        dist(lm[16], lm[0]) > dist(lm[14], lm[0]) * 1.08,
-        dist(lm[20], lm[0]) > dist(lm[18], lm[0]) * 1.08,
-      ].filter(Boolean).length;
-      return pinch < 0.42 && ext >= 2;
-    }
+    function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 
-    function drawTeethRow(xStart, xEnd, yBase, count, dir) {
-      const step = (xEnd - xStart) / count;
-      ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const x0 = xStart + i * step;
-        const xMid = x0 + step * 0.5;
-        const x1 = x0 + step;
-        const fang = (i === 1 || i === count - 2) ? 1.35 : 1.0;
-        ctx.moveTo(x0, yBase);
-        ctx.lineTo(xMid, yBase + dir * 16 * fang);
-        ctx.lineTo(x1, yBase);
+    function smoothLandmarks(raw, alpha = 0.55) {
+      if (!smoothLm) {
+        smoothLm = raw.map(p => ({ x: p.x, y: p.y, z: p.z || 0 }));
+        return smoothLm;
       }
-      ctx.fillStyle = "#f8fafc";
-      ctx.fill();
+      for (let i = 0; i < raw.length; i++) {
+        smoothLm[i].x = alpha * raw[i].x + (1 - alpha) * smoothLm[i].x;
+        smoothLm[i].y = alpha * raw[i].y + (1 - alpha) * smoothLm[i].y;
+        smoothLm[i].z = alpha * (raw[i].z || 0) + (1 - alpha) * (smoothLm[i].z || 0);
+      }
+      return smoothLm;
     }
 
-    function drawProceduralFoxHead(cx, cy, progress, angle) {
-      const minDim = Math.min(cvs.width, cvs.height) || 400;
-      const lunge = progress < 0.45 ? progress / 0.45 : Math.max(0.75, 1.15 - (progress - 0.45) * 0.7);
-      const jawOpen = progress < 0.35
-        ? progress / 0.35
-        : progress < 0.65
-          ? 1 - (progress - 0.35) / 0.30
-          : 0.08;
+    function evalKonPose(lm) {
+      const palm = Math.max(dist(lm[0], lm[9]), 1e-6);
+      const pinchRatio = dist(lm[4], lm[8]) / palm;
 
-      const scale = (minDim / 360) * (0.55 + 0.65 * lunge);
-      const offsetX = (1 - lunge) * minDim * 0.55;
+      // เช็กนิ้วกลาง (12), นิ้วนาง (16), นิ้วก้อย (20) เหยียดยาวกว่าข้อ PIP เทียบกับข้อมือ
+      const extMid = dist(lm[12], lm[0]) > dist(lm[10], lm[0]) * 1.12;
+      const extRing = dist(lm[16], lm[0]) > dist(lm[14], lm[0]) * 1.10;
+      const extPinky = dist(lm[20], lm[0]) > dist(lm[18], lm[0]) * 1.08;
+      const extCount = [extMid, extRing, extPinky].filter(Boolean).length;
 
-      if (progress < 0.2) {
-        ctx.fillStyle = `rgba(255, 245, 240, ${(0.2 - progress) * 2.2})`;
+      // แยกระยะระหว่างปลายนิ้วชี้-กลาง-นาง เพื่อกันมือหุบ
+      const spread = dist(lm[8], lm[12]) / palm + dist(lm[12], lm[16]) / palm;
+
+      // เช็กว่านิ้วชี้และโป้งไม่ได้พับซ้อนลึกเกินไป
+      const indexOpen = dist(lm[8], lm[0]) > dist(lm[5], lm[0]) * 1.05;
+
+      const pass = pinchRatio < 0.34 && extCount >= 2 && spread > 0.42 && indexOpen;
+      return { pass, pinchRatio, extCount, spread, indexOpen };
+    }
+
+    function drawHandSkeleton(lm) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.45)";
+      ctx.lineWidth = 2;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        ctx.beginPath();
+        ctx.moveTo(lm[a].x * cvs.width, lm[a].y * cvs.height);
+        ctx.lineTo(lm[b].x * cvs.width, lm[b].y * cvs.height);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#38bdf8";
+      for (const p of lm) {
+        ctx.beginPath();
+        ctx.arc(p.x * cvs.width, p.y * cvs.height, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // วาดสไตล์อนิเมะ: แสงแฟลชตัดขอบ + เส้นความเร็ว + หางม่วงอมชมพู + ลิ้นแดง + หัวหมาจิ้งจอกงับ
+    function drawAnimeKon(cx, cy, progress, angle) {
+      const minDim = Math.min(cvs.width, cvs.height) || 540;
+      const t = Math.min(Math.max(progress, 0), 1);
+
+      // แสงแฟลชตอนเปิดสัญญา
+      if (t < 0.16) {
+        ctx.fillStyle = `rgba(255, 248, 242, ${(0.16 - t) * 4.2})`;
         ctx.fillRect(0, 0, cvs.width, cvs.height);
       }
+
+      // เส้นความเร็วรอบขอบจอ (speed lines)
+      ctx.save();
+      const lines = 28;
+      for (let i = 0; i < lines; i++) {
+        const ang = (i / lines) * Math.PI * 2 + Math.sin(t * 25 + i) * 0.04;
+        const rInner = minDim * (0.42 + 0.08 * Math.sin(i * 3));
+        const rOuter = Math.max(cvs.width, cvs.height) * 0.85;
+        ctx.strokeStyle = i % 3 === 0 ? "rgba(255,65,65,0.42)" : "rgba(255,255,255,0.22)";
+        ctx.lineWidth = i % 4 === 0 ? 3 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * rInner, cy + Math.sin(ang) * rInner);
+        ctx.lineTo(cx + Math.cos(ang) * rOuter, cy + Math.sin(ang) * rOuter);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // จังหวะพุ่งงับแบบอนิเมะ
+      const snap = t < 0.35 ? (t / 0.35) ** 2.2 : t < 0.58 ? 1 - ((t - 0.35) / 0.23) * 0.85 : 0.15;
+      const lungeScale = (minDim / 420) * (0.72 + 0.62 * (t < 0.45 ? t / 0.45 : 1 - (t - 0.45) * 0.35));
+      const jawGap = 6 + snap * 54;
 
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(angle);
-      ctx.translate(-offsetX, 0);
-      ctx.scale(scale, scale);
+      ctx.scale(lungeScale, lungeScale);
 
-      const aura = ctx.createRadialGradient(0, 0, 15, 0, 0, 165);
-      aura.addColorStop(0, "rgba(220, 38, 38, 0.35)");
-      aura.addColorStop(1, "rgba(220, 38, 38, 0)");
-      ctx.fillStyle = aura;
-      ctx.beginPath();
-      ctx.arc(0, 0, 165, 0, Math.PI * 2);
-      ctx.fill();
-
-      const jawAngle = 0.08 + jawOpen * 0.52;
-
-      // ลิ้นแดง
+      // ลิ้นแดงยาวพุ่งออกจากปาก (อ้างอิงช็อตในภาพ)
       ctx.save();
-      ctx.fillStyle = "#dc2626";
+      ctx.fillStyle = "#ff2a1f";
+      ctx.strokeStyle = "#16070a";
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
-      ctx.moveTo(-25, 8);
-      ctx.quadraticCurveTo(45, 22 + jawOpen * 18, 95, 4);
-      ctx.quadraticCurveTo(40, -6, -25, 8);
+      ctx.moveTo(10, 0);
+      ctx.quadraticCurveTo(75, -14 - snap * 10, 128, -4);
+      ctx.lineTo(116, 4);
+      ctx.lineTo(132, 16);
+      ctx.quadraticCurveTo(74, 18 + snap * 10, 10, 4);
+      ctx.closePath();
       ctx.fill();
+      ctx.stroke();
       ctx.restore();
 
-      // ขากรรไกรล่าง
-      ctx.save();
-      ctx.translate(0, 6);
-      ctx.rotate(jawAngle * 0.55);
-      ctx.fillStyle = "#1e1b2e";
-      ctx.strokeStyle = "#09080f";
+      // คอ/หางสีม่วงอมชมพูมีขนเส้นคม
+      const tailGrad = ctx.createLinearGradient(-220, 0, -30, 0);
+      tailGrad.addColorStop(0, "#240b2c");
+      tailGrad.addColorStop(0.6, "#6a275e");
+      tailGrad.addColorStop(1, "#9d3b67");
+      ctx.fillStyle = tailGrad;
+      ctx.strokeStyle = "#09050b";
       ctx.lineWidth = 4;
       ctx.beginPath();
-      ctx.moveTo(-125, 10);
-      ctx.lineTo(105, 8);
-      ctx.lineTo(70, 48);
-      ctx.lineTo(-95, 58);
+      ctx.moveTo(-220, -24);
+      ctx.quadraticCurveTo(-120, -48, -35, -28);
+      ctx.lineTo(-35, 34);
+      ctx.quadraticCurveTo(-125, 42, -220, 18);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-      drawTeethRow(-85, 85, 12, 6, -1);
-      ctx.restore();
 
-      // หัวและหู
+      // ขากรรไกรล่าง + เขี้ยว
       ctx.save();
-      ctx.translate(0, -6);
-      ctx.rotate(-jawAngle * 0.75);
-
-      ctx.fillStyle = "#24192d";
-      ctx.strokeStyle = "#09080f";
-      ctx.lineWidth = 4;
+      ctx.translate(0, jawGap * 0.45);
+      ctx.rotate(snap * 0.28);
+      ctx.fillStyle = "#1b1424";
       ctx.beginPath();
-      ctx.moveTo(-95, -25);
-      ctx.lineTo(-135, -135);
-      ctx.lineTo(-35, -72);
+      ctx.moveTo(-110, 6);
+      ctx.lineTo(95, 4);
+      ctx.lineTo(68, 42);
+      ctx.lineTo(-85, 46);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(-25, -45);
-      ctx.lineTo(-45, -150);
-      ctx.lineTo(35, -62);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      const furGrad = ctx.createLinearGradient(-130, -90, 120, 40);
-      furGrad.addColorStop(0, "#3b1d2a");
-      furGrad.addColorStop(0.65, "#7c2d12");
-      furGrad.addColorStop(1, "#ea580c");
-
-      ctx.fillStyle = furGrad;
-      ctx.beginPath();
-      ctx.moveTo(-135, -20);
-      ctx.quadraticCurveTo(-50, -95, 45, -52);
-      ctx.lineTo(128, -14);
-      ctx.lineTo(105, 14);
-      ctx.lineTo(-95, 18);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = "#f5ebe0";
-      ctx.beginPath();
-      ctx.moveTo(20, -24);
-      ctx.lineTo(125, -14);
-      ctx.lineTo(95, 14);
-      ctx.lineTo(15, 14);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = "#09080f";
-      ctx.beginPath();
-      ctx.ellipse(122, -12, 11, 8, 0.2, 0, Math.PI * 2);
-      ctx.fill();
-
-      drawTeethRow(-70, 88, 12, 6, 1);
-
-      ctx.fillStyle = "#fef08a";
-      ctx.shadowColor = "#ef4444";
-      ctx.shadowBlur = 16;
-      ctx.beginPath();
-      ctx.moveTo(-15, -34);
-      ctx.lineTo(34, -22);
-      ctx.lineTo(8, -10);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = "#09080f";
-      ctx.fillRect(6, -30, 5, 18);
-
-      ctx.restore();
+      // เขี้ยวล่าง
+      ctx.fillStyle = "#fff8f0";
+      for (let i = -2; i <= 2; i++) {
+        const bx = i * 28;
+        ctx.beginPath();
+        ctx.moveTo(bx - 7, 8);
+        ctx.lineTo(bx, Math.abs(i) === 2 ? -18 : -11);
+        ctx.lineTo(bx + 7, 8);
+        ctx.closePath();
+        ctx.fill();
+      }
       ctx.restore();
 
+      // หัวหมาจิ้งจอกบน + หูตั้ง + ตาเรืองแสง
       ctx.save();
-      ctx.font = "900 44px sans-serif";
+      ctx.translate(0, -jawGap * 0.55);
+      ctx.rotate(-snap * 0.34);
+
+      // หู 2 ข้าง
+      const drawEar = (xBase, tipX, tipY, xEnd) => {
+        ctx.fillStyle = "#19101f";
+        ctx.beginPath();
+        ctx.moveTo(xBase, -24);
+        ctx.lineTo(tipX, tipY);
+        ctx.lineTo(xEnd, -36);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      };
+      drawEar(-88, -124, -128, -32);
+      drawEar(-24, -44, -138, 28);
+
+      // หน้าหมาจิ้งจอก
+      const headGrad = ctx.createLinearGradient(-110, -75, 115, 20);
+      headGrad.addColorStop(0, "#3a1929");
+      headGrad.addColorStop(0.55, "#9a3412");
+      headGrad.addColorStop(1, "#f97316");
+      ctx.fillStyle = headGrad;
+      ctx.beginPath();
+      ctx.moveTo(-115, -18);
+      ctx.quadraticCurveTo(-35, -86, 48, -44);
+      ctx.lineTo(118, -10);
+      ctx.lineTo(96, 12);
+      ctx.lineTo(-92, 14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // แถบสีขาวรอบปาก
+      ctx.fillStyle = "#fff7ed";
+      ctx.beginPath();
+      ctx.moveTo(26, -20);
+      ctx.lineTo(116, -10);
+      ctx.lineTo(94, 12);
+      ctx.lineTo(22, 12);
+      ctx.closePath();
+      ctx.fill();
+
+      // จมูก
+      ctx.fillStyle = "#09050b";
+      ctx.beginPath();
+      ctx.ellipse(112, -8, 9, 6.5, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+
+      // เขี้ยวบน
+      ctx.fillStyle = "#fff8f0";
+      for (let i = -2; i <= 2; i++) {
+        const bx = i * 26 + 10;
+        ctx.beginPath();
+        ctx.moveTo(bx - 7, 10);
+        ctx.lineTo(bx, Math.abs(i) === 2 ? 28 : 19);
+        ctx.lineTo(bx + 7, 10);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // ตาคมเรืองแสง
+      ctx.save();
+      ctx.shadowColor = "#ff2a1f";
+      ctx.shadowBlur = 14;
+      ctx.fillStyle = "#fde047";
+      ctx.beginPath();
+      ctx.moveTo(-14, -30);
+      ctx.lineTo(34, -20);
+      ctx.lineTo(8, -9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#09050b";
+      ctx.fillRect(6, -27, 5, 16);
+      ctx.restore();
+
+      ctx.restore();
+      ctx.restore();
+
+      // ตัวอักษร KON! แบบคอมิก
+      ctx.save();
+      ctx.font = "900 54px Impact, 'Arial Black', sans-serif";
       ctx.textAlign = "center";
-      ctx.lineWidth = 7;
-      ctx.strokeStyle = "#09080f";
-      ctx.strokeText("KON!", cx, Math.max(54, cy - scale * 115));
-      ctx.fillStyle = "#ef4444";
-      ctx.fillText("KON!", cx, Math.max(54, cy - scale * 115));
+      ctx.lineWidth = 9;
+      ctx.strokeStyle = "#09050b";
+      const ty = Math.max(60, cy - lungeScale * 110);
+      ctx.strokeText("KON!", cx, ty);
+      ctx.fillStyle = "#ff2a1f";
+      ctx.fillText("KON!", cx, ty);
       ctx.restore();
     }
 
@@ -272,9 +334,9 @@
         },
         runningMode: "VIDEO",
         numHands: 1,
-        minHandDetectionConfidence: 0.5,
-        minHandPresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5,
+        minHandDetectionConfidence: 0.65,
+        minHandPresenceConfidence: 0.65,
+        minTrackingConfidence: 0.65,
       });
     }
 
@@ -289,18 +351,15 @@
 
         const nowMs = performance.now();
         const res = landmarker.detectForVideo(vid, nowMs);
-        let detected = false;
+        let metrics = null;
 
         if (res.landmarks && res.landmarks.length > 0) {
-          const lm = res.landmarks[0];
-          ctx.fillStyle = "#34d399";
-          for (const p of lm) {
-            ctx.beginPath();
-            ctx.arc(p.x * cvs.width, p.y * cvs.height, 4, 0, Math.PI * 2);
-            ctx.fill();
-          }
-          if (isKonPose(lm)) {
-            detected = true;
+          const lm = smoothLandmarks(res.landmarks[0]);
+          drawHandSkeleton(lm);
+          metrics = evalKonPose(lm);
+
+          if (metrics.pass) {
+            holdFrames++;
             bitePos = {
               x: ((lm[4].x + lm[8].x) * 0.5) * cvs.width,
               y: ((lm[4].y + lm[8].y) * 0.5) * cvs.height,
@@ -308,18 +367,31 @@
             const wx = lm[0].x * cvs.width;
             const wy = lm[0].y * cvs.height;
             biteAngle = Math.atan2(wy - bitePos.y, wx - bitePos.x);
-            if (nowMs - lastTrigger > 1200) {
+
+            if (holdFrames >= 3 && nowMs - lastTrigger > 1100) {
               lastTrigger = nowMs;
               animStart = nowMs;
             }
+          } else {
+            holdFrames = 0;
           }
+        } else {
+          smoothLm = null;
+          holdFrames = 0;
         }
 
-        if (animStart > 0 && nowMs - animStart <= 950) {
-          drawProceduralFoxHead(bitePos.x, bitePos.y, (nowMs - animStart) / 950, biteAngle);
+        if (animStart > 0 && nowMs - animStart <= 1050) {
+          drawAnimeKon(bitePos.x, bitePos.y, (nowMs - animStart) / 1050, biteAngle);
         }
 
-        statusEl.textContent = detected ? "KON DETECTED!" : "ทำท่า Kon หน้ากล้องหลัง";
+        if (showHud) {
+          hudEl.style.display = "block";
+          hudEl.textContent = metrics
+            ? `pinch=${metrics.pinchRatio.toFixed(2)} (<0.34) | ext=${metrics.extCount}/3 (>=2) | spread=${metrics.spread.toFixed(2)} (>0.42) | open=${metrics.indexOpen} | hold=${holdFrames}`
+            : "ไม่พบมือในเฟรม";
+        }
+
+        statusEl.textContent = holdFrames >= 3 ? "KON DETECTED!" : "ทำท่า Kon หน้ากล้องหลัง";
       }
       rafId = requestAnimationFrame(loop);
     }
@@ -328,7 +400,7 @@
       try {
         await initModel();
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" } },
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
         });
         vid.srcObject = stream;
@@ -351,6 +423,11 @@
       bitePos = { x: cvs.width * 0.5, y: cvs.height * 0.5 };
       biteAngle = 0;
       animStart = performance.now();
+    };
+
+    document.getElementById("debugBtn").onclick = () => {
+      showHud = !showHud;
+      hudEl.style.display = showHud ? "block" : "none";
     };
   </script>
 </body>
